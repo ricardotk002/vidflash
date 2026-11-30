@@ -5,4 +5,4 @@ datasets
 wandb
 pillow
 numpy
--e ../flashmap
+flashmap>=0.2.1
