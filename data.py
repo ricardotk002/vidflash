@@ -74,17 +74,24 @@ def main():
     pad = processor.tokenizer.pad_token_id
     rows = json.load(open(args.json))[args.start : args.end]
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+    def generate(images, prompts):
+        inputs = processor(
+            images=[Image.open(x).convert("RGB") for x in images], text=prompts, return_tensors="pt", padding=True
+        ).to("cuda", torch.bfloat16)
+        out = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False)
+        return [[x for x in ids if x != pad] for ids in out[:, inputs.input_ids.shape[1] :].tolist()]
+
     with open(args.out, "a") as f:
         for i in range(0, len(rows), args.batch):
             chunk = rows[i : i + args.batch]
             images = [os.path.join(args.image_dir, r["image"]) for r in chunk]
             prompts = [chat_prompt(processor, r["conversations"][0]["value"].replace("<image>", "").strip()) for r in chunk]
-            inputs = processor(
-                images=[Image.open(x).convert("RGB") for x in images], text=prompts, return_tensors="pt", padding=True
-            ).to("cuda", torch.bfloat16)
-            out = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False)
-            for image, prompt, ids in zip(images, prompts, out[:, inputs.input_ids.shape[1] :].tolist()):
-                ids = [x for x in ids if x != pad]
+            try:
+                responses = generate(images, prompts)
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                responses = [generate([x], [p])[0] for x, p in zip(images, prompts)]
+            for image, prompt, ids in zip(images, prompts, responses):
                 text = processor.tokenizer.decode(ids, skip_special_tokens=True).strip()
                 f.write(json.dumps(dict(image=image, prompt=prompt, response=text, response_ids=ids)) + "\n")
             f.flush()
