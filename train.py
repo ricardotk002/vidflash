@@ -6,6 +6,7 @@ from functools import partial
 import torch
 import torch.nn.functional as F
 import wandb
+from tqdm import tqdm
 from torch.utils.data import DataLoader
 from transformers import AutoProcessor, LlavaNextForConditionalGeneration
 
@@ -136,7 +137,8 @@ def main():
         return log | {f"val/acc_slot{k + 1}": v.item() for k, v in enumerate(slot_acc)}
 
     m.train()
-    for step, batch in zip(range(start + 1, args.steps + 1), batches()):
+    bar = tqdm(range(start + 1, args.steps + 1), initial=start, total=args.steps)
+    for step, batch in zip(bar, batches()):
         batch = {k: v.cuda(non_blocking=True) for k, v in batch.items()}
         feats = target_features(m, target, batch)
         with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -146,6 +148,7 @@ def main():
         opt.step(), sched.step(), opt.zero_grad(set_to_none=True)
         log = {"train/loss": loss.item(), "train/grad_norm": gnorm.item(), "train/lr": sched.get_last_lr()[0]}
         log["train/acc"] = ((match & valid).sum() / valid.sum()).item()
+        bar.set_postfix(loss=f"{log['train/loss']:.3f}", acc=f"{log['train/acc']:.3f}")
         if step % args.eval_every == 0 or step == args.steps:
             log |= evaluate()
         if step % args.save_every == 0 or step == args.steps:
