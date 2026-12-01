@@ -50,6 +50,16 @@ def spec_generate(m, target, inputs, K, steps, max_new, eos, image_id):
     return tokens[:max_new], accepted
 
 
+@torch.no_grad()
+def divergence(target, inputs, ref, tokens):
+    i = next((j for j, (x, y) in enumerate(zip(ref, tokens)) if x != y), None)
+    if i is None:
+        return min(len(ref), len(tokens)), float("nan")
+    ids = torch.cat([inputs["input_ids"], torch.tensor([ref[:i]], dtype=torch.long, device=inputs["input_ids"].device)], 1)
+    logits = target(**dict(inputs, input_ids=ids, attention_mask=torch.ones_like(ids)), logits_to_keep=1).logits[0, -1].float()
+    return i, (logits[ref[i]] - logits[tokens[i]]).item()
+
+
 def timed(fn):
     torch.cuda.synchronize()
     t = time.perf_counter()
@@ -103,6 +113,10 @@ def main():
                     accepted += acc
                     exact += tokens == ref
                     t_spec, t_ar, n_tok = t_spec + dt, t_ar + ar_time, n_tok + len(tokens)
+                    if tokens != ref:
+                        i, gap = divergence(target, inputs, ref, tokens)
+                        print(f"mismatch at token {i}/{len(ref)} (spec {len(tokens)}), logit gap {gap:.3f}: "
+                              f"{processor.tokenizer.decode(ref[max(i - 5, 0) : i + 1])!r} vs {processor.tokenizer.decode(tokens[i : i + 1])!r}")
                 acc = torch.tensor(accepted)
                 key = f"{bench}/K{K}/steps{steps}"
                 log = {
