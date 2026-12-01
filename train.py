@@ -74,6 +74,7 @@ def main():
     p.add_argument("--project", default="vidflash")
     p.add_argument("--group", default="block-sweep")
     p.add_argument("--run_name", default=None)
+    p.add_argument("--resume", action="store_true")
     args = p.parse_args()
     name = args.run_name or f"{args.variant}-K{args.block_size}"
     out = os.path.join(args.out, name)
@@ -88,6 +89,7 @@ def main():
 
     full = LlavaJsonl(args.data, processor)
     train_ds, val_ds = LlavaJsonl(None, processor, full.rows[args.n_val :]), LlavaJsonl(None, processor, full.rows[: args.n_val])
+    assert len(train_ds) >= args.bs, f"{len(full)} rows, {args.n_val} held out for validation: lower --n_val"
     loader = partial(DataLoader, batch_size=args.bs, collate_fn=partial(collate, pad_id=pad_id), num_workers=4)
     train_dl, val_dl = loader(train_ds, shuffle=True, drop_last=True), loader(val_ds)
 
@@ -96,7 +98,15 @@ def main():
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: s / max(warmup, 1) if s < warmup else 0.5 * (1 + math.cos(math.pi * (s - warmup) / max(args.steps - warmup, 1)))
     )
-    wandb.init(project=args.project, group=args.group, name=name, config=vars(args) | {"params": sum(x.numel() for x in m.parameters())})
+    state_path, start, run_id = os.path.join(out, "state.pt"), 0, None
+    if args.resume and os.path.exists(state_path):
+        state = torch.load(state_path, map_location="cuda")
+        m.load_state_dict(state["model"]), opt.load_state_dict(state["opt"]), sched.load_state_dict(state["sched"])
+        start, run_id = state["step"], state["wandb_id"]
+    wandb.init(
+        project=args.project, group=args.group, name=name, id=run_id, resume="allow" if run_id else None,
+        config=vars(args) | {"params": sum(x.numel() for x in m.parameters())},
+    )
     loss_args = dict(E=E, W=W, K=args.block_size, N=args.anchors, kappa=args.kappa, text_only=args.variant == "text", image_id=image_id)
 
     def batches():
@@ -126,7 +136,7 @@ def main():
         return log | {f"val/acc_slot{k + 1}": v.item() for k, v in enumerate(slot_acc)}
 
     m.train()
-    for step, batch in zip(range(1, args.steps + 1), batches()):
+    for step, batch in zip(range(start + 1, args.steps + 1), batches()):
         batch = {k: v.cuda(non_blocking=True) for k, v in batch.items()}
         feats = target_features(m, target, batch)
         with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -140,6 +150,7 @@ def main():
             log |= evaluate()
         if step % args.save_every == 0 or step == args.steps:
             m.save_pretrained(out)
+            torch.save(dict(model=m.state_dict(), opt=opt.state_dict(), sched=sched.state_dict(), step=step, wandb_id=wandb.run.id), state_path)
         wandb.log(log, step=step)
     wandb.finish()
 
