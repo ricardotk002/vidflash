@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import time
 
@@ -6,6 +7,7 @@ import torch
 import wandb
 from datasets import load_dataset
 from flashmap import FlashMapDraftModel
+from PIL import Image
 from transformers import AutoProcessor, DynamicCache, LlavaNextForConditionalGeneration
 
 from data import MODEL, chat_prompt
@@ -71,7 +73,8 @@ def timed(fn):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--ckpt", required=True)
-    p.add_argument("--bench", nargs="+", default=list(BENCH))
+    p.add_argument("--bench", nargs="+", default=list(BENCH), choices=[*BENCH, "val"])
+    p.add_argument("--val_data", default="data/train.jsonl")
     p.add_argument("--n", type=int, default=100)
     p.add_argument("--steps", type=int, nargs="+", default=[1, 16])
     p.add_argument("--block_size", type=int, nargs="+", default=None)
@@ -94,11 +97,15 @@ def main():
     curves = wandb.Table(columns=["bench", "steps", "block_size", "slot", "cond_accept"])
 
     for bench in args.bench:
-        path, config, split, question = BENCH[bench]
-        rows = load_dataset(path, config, split=f"{split}[:{args.n}]")
+        if bench == "val":
+            rows = [json.loads(line) for line, _ in zip(open(args.val_data), range(args.n))]
+            pairs = [(Image.open(r["image"]), r["prompt"]) for r in rows]
+        else:
+            path, config, split, question = BENCH[bench]
+            pairs = [(r["image"], chat_prompt(processor, question(r))) for r in load_dataset(path, config, split=f"{split}[:{args.n}]")]
         examples = []
-        for r in rows:
-            inputs = processor(images=r["image"].convert("RGB"), text=chat_prompt(processor, question(r)), return_tensors="pt")
+        for image, prompt in pairs:
+            inputs = processor(images=image.convert("RGB"), text=prompt, return_tensors="pt")
             inputs = inputs.to("cuda", torch.bfloat16)
             generate = lambda: target.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False)
             if not examples:
