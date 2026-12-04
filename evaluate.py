@@ -1,29 +1,14 @@
 import argparse
-import json
 import os
-import time
 
 import torch
 import wandb
-from datasets import load_dataset
 from flashmap import FlashMapDraftModel
-from PIL import Image
 from transformers import AutoProcessor, DynamicCache, LlavaNextForConditionalGeneration
 
-from data import MODEL, chat_prompt
+from bench import BENCH, load_pairs, timed
+from data import MODEL
 from model import cat_kv, context_kv, draft
-
-BENCH = {
-    "llava_wild": ("lmms-lab/llava-bench-in-the-wild", None, "train", lambda r: r["question"]),
-    "textvqa": ("lmms-lab/textvqa", None, "validation", lambda r: r["question"]),
-    "chartqa": ("lmms-lab/ChartQA", None, "test", lambda r: r["question"]),
-    "scienceqa": (
-        "lmms-lab/ScienceQA",
-        "ScienceQA-IMG",
-        "test",
-        lambda r: r["question"] + "\n" + "\n".join(f"{chr(65 + i)}. {c}" for i, c in enumerate(r["choices"])),
-    ),
-}
 
 
 @torch.no_grad()
@@ -62,14 +47,6 @@ def divergence(target, inputs, ref, tokens):
     return i, (logits[ref[i]] - logits[tokens[i]]).item()
 
 
-def timed(fn):
-    torch.cuda.synchronize()
-    t = time.perf_counter()
-    out = fn()
-    torch.cuda.synchronize()
-    return out, time.perf_counter() - t
-
-
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--ckpt", required=True)
@@ -97,12 +74,7 @@ def main():
     curves = wandb.Table(columns=["bench", "steps", "block_size", "slot", "cond_accept"])
 
     for bench in args.bench:
-        if bench == "val":
-            rows = [json.loads(line) for line, _ in zip(open(args.val_data), range(args.n))]
-            pairs = [(Image.open(r["image"]), r["prompt"]) for r in rows]
-        else:
-            path, config, split, question = BENCH[bench]
-            pairs = [(r["image"], chat_prompt(processor, question(r))) for r in load_dataset(path, config, split=f"{split}[:{args.n}]")]
+        pairs = load_pairs(bench, processor, args.n, args.val_data)
         examples = []
         for image, prompt in pairs:
             inputs = processor(images=image.convert("RGB"), text=prompt, return_tensors="pt")

@@ -31,3 +31,17 @@ python evaluate.py --ckpt checkpoints/vision-K8 --steps 1 16 --n 50
 
 python evaluate.py --ckpt checkpoints/vision-K8 --bench val --n 50 --steps 1
 ```
+
+## DREAM baseline
+
+Benchmarks the pretrained [DREAM](https://github.com/sai-lab-nyu/dream) drafter for the same target model (LLaVA-1.6-Vicuna-7B) on the same benchmarks, and logs the same metrics as `evaluate.py`. DREAM needs `transformers==4.49`, so it runs in a separate conda env.
+
+```
+./dream_setup.sh                      # once, inside the container with the overlay mounted :rw
+mkdir -p logs
+OVERLAY=/path/overlay.ext3 SIF=/path/image.sif sbatch dream_eval.sbatch
+# or try other draft trees (total tokens, depth, top-k):
+OVERLAY=... SIF=... sbatch dream_eval.sbatch --tree 60,8,4 --tree 30,6,4
+```
+
+`speedup` is measured against the same HF `generate` baseline as `evaluate.py`. `speedup_vs_dream_ar` is measured against DREAM's own plain autoregressive loop, which runs on the same KV-cache code. Results go to wandb (`eval-dream`) and `results/dream.json`.
