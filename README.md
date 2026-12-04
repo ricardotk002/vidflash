@@ -39,9 +39,9 @@ Benchmarks the pretrained [DREAM](https://github.com/sai-lab-nyu/dream) drafter 
 ```
 ./dream_setup.sh                      # once, inside the container with the overlay mounted :rw
 mkdir -p logs
-OVERLAY=/path/overlay.ext3 SIF=/path/image.sif sbatch dream_eval.sbatch
+sbatch dream_eval.sbatch             # add OVERLAY=... SIF=... if conda lives in an apptainer overlay
 # or try other draft trees (total tokens, depth, top-k):
-OVERLAY=... SIF=... sbatch dream_eval.sbatch --tree 60,8,4 --tree 30,6,4
+sbatch dream_eval.sbatch --tree 60,8,4 --tree 30,6,4
 ```
 
 `speedup` is measured against the same HF `generate` baseline as `evaluate.py`. `speedup_vs_dream_ar` is measured against DREAM's own plain autoregressive loop, which runs on the same KV-cache code. Results go to wandb (`eval-dream`) and `results/dream.json`.

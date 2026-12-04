@@ -5,14 +5,17 @@
 #SBATCH --gres=gpu:1
 #SBATCH --time=06:00:00
 #SBATCH --output=logs/%x-%j.out
-# Submit from the repo root: OVERLAY=... SIF=... sbatch dream_eval.sbatch [extra dream_eval.py args]
-# OVERLAY / SIF are the overlay .ext3 and container image from the NYU apptainer+conda setup.
+# Submit from the repo root: sbatch dream_eval.sbatch [extra dream_eval.py args]
+# If conda lives in an apptainer overlay, also set OVERLAY (the .ext3) and SIF (the image).
 set -euo pipefail
-: "${OVERLAY:?set OVERLAY to your conda overlay .ext3}" "${SIF:?set SIF to the singularity image}"
 export HF_HOME=${HF_HOME:-/scratch/$USER/hf}
+# conda activate, not conda run: conda run mistakes the script's --n for its own --name.
+CMD="conda activate dream && PYTHONPATH=third_party/dream python dream_eval.py --n 50 $*"
 
-singularity exec --nv --overlay "$OVERLAY":ro "$SIF" /bin/bash -c "
-  source /ext3/env.sh
-  cd $PWD
-  PYTHONPATH=third_party/dream conda run --no-capture-output -n dream python dream_eval.py --n 50 $*
-"
+if [ -n "${OVERLAY:-}" ]; then
+  : "${SIF:?set SIF to the apptainer image used with your overlay}"
+  apptainer exec --nv --overlay "$OVERLAY":ro "$SIF" /bin/bash -c "source /ext3/env.sh && cd $PWD && $CMD"
+else
+  eval "$(conda shell.bash hook)"
+  eval "$CMD"
+fi
