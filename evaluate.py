@@ -11,7 +11,7 @@ from PIL import Image
 from transformers import AutoProcessor, DynamicCache, LlavaNextForConditionalGeneration
 
 from data import MODEL, chat_prompt
-from model import cat_kv, context_kv, draft
+from model import Drafter
 
 BENCH = {
     "llava_wild": ("lmms-lab/llava-bench-in-the-wild", None, "train", lambda r: r["question"]),
@@ -27,28 +27,24 @@ BENCH = {
 
 
 @torch.no_grad()
-def spec_generate(m, target, inputs, K, steps, max_new, eos, image_id):
-    E, W = target.get_input_embeddings().weight, target.get_output_embeddings().weight
-    ids, dev = inputs["input_ids"], inputs["input_ids"].device
+def spec_generate(d, target, inputs, max_new, eos, image_id):
+    ids, K = inputs["input_ids"], d.K
     P = ids.shape[1]
-    with m.target_features(target) as feats:
+    with d.m.target_features(target) as feats:
         cache = DynamicCache()
         out = target(**inputs, past_key_values=cache, use_cache=True, logits_to_keep=1)
         tokens, accepted = [out.logits[0, -1].argmax().item()], []
-        ctx = context_kv(m, feats(), torch.arange(P, device=dev)[None])
-        visible = ids[0] != image_id if m.config.variant == "text" else torch.ones(P, dtype=torch.bool, device=dev)
+        d.write(feats(), ids[0] != image_id if d.m.config.variant == "text" else torch.ones_like(ids[0], dtype=torch.bool))
         while len(tokens) < max_new and tokens[-1] != eos:
-            a = P + len(tokens) - 1
-            d = draft(m, ctx, visible, tokens[-1], a, E, W, K, steps)
-            out = target(input_ids=torch.cat([torch.tensor([[tokens[-1]]], device=dev), d], 1), past_key_values=cache, use_cache=True)
-            best = out.logits[0].argmax(-1)
-            n = int((d[0] == best[:-1]).cumprod(0).sum())
-            new = d[0, :n].tolist() + [best[n].item()]
+            draft = d.draft(P + len(tokens) - 1, tokens[-1])
+            out = target(input_ids=torch.cat([draft.new_tensor([[tokens[-1]]]), draft], 1), past_key_values=cache, use_cache=True)
+            d.commit(feats())
+            x = torch.cat([draft[0], out.logits[0].argmax(-1)]).tolist()
+            n = next((i for i in range(K) if x[i] != x[K + i]), K)
+            new = x[:n] + [x[K + n]]
             tokens += new[: new.index(eos) + 1] if eos in new else new
             accepted.append(n)
-            cache.crop(-(cache.get_seq_length() - a - n - 1))
-            ctx = cat_kv(ctx, context_kv(m, feats()[:, : n + 1], torch.arange(a, a + n + 1, device=dev)[None]))
-            visible = torch.cat([visible, visible.new_ones(n + 1)])
+            cache.crop(-(K - n))
     return tokens[:max_new], accepted
 
 
@@ -88,6 +84,7 @@ def main():
     target = LlavaNextForConditionalGeneration.from_pretrained(MODEL, dtype=torch.bfloat16, device_map="cuda").eval()
     m = FlashMapDraftModel.from_pretrained(args.ckpt, dtype=torch.bfloat16).cuda().eval()
     eos, image_id = processor.tokenizer.eos_token_id, target.config.image_token_id
+    E, W = target.get_input_embeddings().weight, target.get_output_embeddings().weight
     sizes = args.block_size or [m.config.block_size]
     name = os.path.basename(args.ckpt.rstrip("/"))
     wandb.init(
@@ -109,14 +106,17 @@ def main():
             inputs = inputs.to("cuda", torch.bfloat16)
             generate = lambda: target.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False)
             if not examples:
-                generate(), spec_generate(m, target, inputs, sizes[0], 1, 32, eos, image_id)
+                generate()
             ref, t_ar = timed(generate)
             examples.append((inputs, ref[0, inputs["input_ids"].shape[1] :].tolist(), t_ar))
+        length = max(x[0]["input_ids"].shape[1] for x in examples) + args.max_new_tokens + max(sizes) + 2
         for K in sizes:
             for steps in args.steps:
+                d = Drafter(m, E, W, K, steps, length)
+                spec_generate(d, target, examples[0][0], 32, eos, image_id)
                 accepted, exact, t_spec, t_ar, n_tok = [], 0, 0.0, 0.0, 0
                 for inputs, ref, ar_time in examples:
-                    (tokens, acc), dt = timed(lambda: spec_generate(m, target, inputs, K, steps, args.max_new_tokens, eos, image_id))
+                    (tokens, acc), dt = timed(lambda: spec_generate(d, target, inputs, args.max_new_tokens, eos, image_id))
                     accepted += acc
                     exact += tokens == ref
                     t_spec, t_ar, n_tok = t_spec + dt, t_ar + ar_time, n_tok + len(tokens)

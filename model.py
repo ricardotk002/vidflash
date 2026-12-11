@@ -76,17 +76,66 @@ def run(m, inputs, t, positions, kv, self_mask, cross_mask):
     return m.head(h)
 
 
-@torch.no_grad()
-def draft(m, ctx_kv, visible, anchor_id, a, E, W, K, steps, generator=None):
-    dev, V = E.device, W.shape[0]
-    pos = torch.tensor([[a]], device=dev)
-    kv = cat_kv(ctx_kv, anchor_kv(m, E[anchor_id].view(1, 1, -1), pos))
-    cross = torch.cat([visible, visible.new_ones(1)]).view(1, 1, 1, -1)
-    positions = a + 1 + torch.arange(K, device=dev)[None]
-    x = torch.randn(1, K, V, device=dev, generator=generator)
-    g = grid(steps, V)
-    for s, nxt in zip(g[:-1], g[1:]):
-        t = torch.full((1, K), s, device=dev)
-        logits = F.linear(run(m, state_inputs(m, x, t, E), t, positions, kv, None, cross).to(W.dtype), W).float()
-        x = ((1 - nxt) * x + (nxt - s) * logits.softmax(-1)) / (1 - s)
-    return logits.argmax(-1)
+class Drafter:
+    @torch.no_grad()
+    def __init__(self, m, E, W, K, steps, length):
+        c, dev = m.config, E.device
+        self.m, self.E, self.W, self.K, self.grid = m, E, W, K, grid(steps, W.shape[0])
+        self.kv = torch.zeros(c.num_hidden_layers, 2, 1, c.num_attention_heads, length, m.head_dim, device=dev, dtype=m.dtype)
+        self.feats = torch.zeros(1, K + 1, c.target_hidden_size * len(c.target_layer_ids), device=dev, dtype=E.dtype)
+        self.visible, self.ar = torch.zeros(length, dtype=torch.bool, device=dev), torch.arange(length, device=dev)
+        self.a, self.anchor = torch.zeros((), dtype=torch.long, device=dev), torch.zeros(1, dtype=torch.long, device=dev)
+        self.blank = state_inputs(m, torch.zeros(1, K, W.shape[0], device=dev), torch.zeros(1, K, device=dev), E)
+        self._draft_fn, self._commit_fn = self._graph(self._draft), self._graph(self._commit)
+
+    def _graph(self, fn):
+        if self.ar.device.type != "cuda":
+            return fn
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            fn()
+        torch.cuda.current_stream().wait_stream(s)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            out = fn()
+        return lambda: (g.replay(), out)[1]
+
+    def _put(self, idx, kvs):
+        for kv, (k, v) in zip(self.kv, kvs):
+            kv[0].index_copy_(2, idx, k), kv[1].index_copy_(2, idx, v)
+
+    def _draft(self):
+        m, K, a = self.m, self.K, self.a
+        self._put(a.view(1), anchor_kv(m, self.E.index_select(0, self.anchor)[None], a.view(1, 1)))
+        mask = ((self.visible | (self.ar == a)) & (self.ar <= a)).view(1, 1, 1, -1)
+        kv, pos, x, inputs = [(t[0], t[1]) for t in self.kv], (a + 1 + self.ar[:K])[None], None, self.blank
+        for s, nxt in zip(self.grid[:-1], self.grid[1:]):
+            t = torch.full((1, K), s, device=a.device)
+            if s > 0:
+                inputs = state_inputs(m, x, t, self.E)
+            logits = F.linear(run(m, inputs, t, pos, kv, None, mask).to(self.W.dtype), self.W).float()
+            if nxt < 1:
+                x = ((1 - nxt) * (torch.randn_like(logits) if x is None else x) + (nxt - s) * logits.softmax(-1)) / (1 - s)
+        return logits.argmax(-1)
+
+    def _commit(self):
+        idx = self.a + self.ar[: self.K + 1]
+        self._put(idx, context_kv(self.m, self.feats, idx[None]))
+        self.visible.index_fill_(0, idx, True)
+
+    @torch.no_grad()
+    def write(self, feats, visible):
+        n = feats.shape[1]
+        self._put(self.ar[:n], context_kv(self.m, feats, self.ar[:n][None]))
+        self.visible[:n] = visible
+
+    @torch.no_grad()
+    def draft(self, a, anchor):
+        self.a.fill_(a), self.anchor.fill_(anchor)
+        return self._draft_fn()
+
+    @torch.no_grad()
+    def commit(self, feats):
+        self.feats.copy_(feats)
+        self._commit_fn()
