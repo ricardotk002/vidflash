@@ -17,7 +17,9 @@ set -euo pipefail
 WORK=/scratch/$USER
 OVERLAY=$WORK/vidflash-env/vidflash.ext3
 SIF=/share/apps/images/cuda12.6.3-cudnn9.5.1-ubuntu22.04.5.sif
-export HF_HOME=$WORK/hf_cache HF_HUB_OFFLINE=1
+# Offline, and no Hub kernels: transformers 5 would otherwise fetch activation
+# kernels from the Hub; plain torch also keeps the AR baseline like DREAM's.
+export HF_HOME=$WORK/hf_cache HF_HUB_OFFLINE=1 USE_HUB_KERNELS=NO
 # Same folders as DREAM's jobs: the shared datasets folder (ScienceQA, ChartQA,
 # MathVista, OCRBench-v2), then MMT-Bench and SEED-Bench-2 from DREAM's prepare_benchmarks.sbatch.
 DATASETS=${DATASETS:-/scratch/mom8702/finalproject_effai/DREAM/dream/datasets $WORK/bench}
