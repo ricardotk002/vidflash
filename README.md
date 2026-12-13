@@ -34,6 +34,8 @@ python evaluate.py --ckpt checkpoints/vision-K8 --bench val --n 50 --steps 1
 
 ## Evaluate on the DREAM benchmarks
 
+The research plan (visual tokens for the drafter, compression, comparison with DREAM) is in [PLAN.md](PLAN.md).
+
 `eval_metrics.py` runs the drafters on the same prompts as DREAM's `dream/evaluation/eval_metrics.py` (same benchmarks, sampling, prompts and AR baseline) and reports the same metrics in the same `summary.json` format. On the cluster, from the repo root:
 
 ```
