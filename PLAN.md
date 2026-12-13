@@ -16,6 +16,7 @@ and [`vidflash-vision-K8`](https://huggingface.co/ricardotk002/vidflash-vision-K
 - [x] Phase 0 code: `eval_metrics.py`, `setup_env.sbatch`, `smoke_test.sbatch`, `run_all.sbatch`
 - [ ] Phase 0 runs: smoke test (match ≈ 100%), then `run_all`, then the table against DREAM
 - [ ] Phase 1a: alignment diagnostics and offline τ on a dev split
+  (code: `diagnose.py`, `diagnose.sbatch`; its offline drafts match `model.Drafter`'s logits to 2e-6)
 - [ ] Phase 1: visual tokens into the released drafters, no training
 - [ ] Phase 2: visual token compression, no training
 - [ ] Phase 3: train the visual path, rerun Phases 1–2
