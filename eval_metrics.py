@@ -1,0 +1,391 @@
+"""Measure vidflash speculative decoding against plain autoregressive decoding,
+on the same prompts and with the same metrics as DREAM's
+dream/evaluation/eval_metrics.py, so the two tables can be read side by side.
+
+What is shared with DREAM's script, to keep the comparison fair:
+  * benchmark discovery (--datasets-dir with the same file patterns, or
+    --data-file), image decoding, prompt construction (chat template, text_first)
+  * sampling: drop rows without an image, shuffle with seed 42, take the first
+    --num-samples (plus --warmup extra rows from the first benchmark, run and not
+    counted), so the counted prompts are the ones DREAM was measured on
+  * the AR baseline: one target forward per token after the prefill, as in
+    DREAM's naive_generate, timed from the start of the prefill
+  * the metrics, computed by the same summarize(): end-to-end and decode-only
+    speedup, tokens per step (tau), tokens/s, exact match with AR, and the
+    fraction of prompt positions the drafter sees
+Decoding is greedy only (DREAM's --temperature 0).
+
+Each SD setting is one drafter checkpoint, a number of flow-map steps and a
+choice of which prompt positions the drafter may read:
+  trained  as the checkpoint was trained (text variant: no image positions)
+  visible  every prompt position, image positions included
+  hidden   no image positions
+All settings of one sample share its AR run.
+
+    python eval_metrics.py \
+        --base-model-path /path/to/llava-v1.6-vicuna-7b-hf \
+        --ckpt ricardotk002/vidflash-text-K8 ricardotk002/vidflash-vision-K8 \
+        --datasets-dir /path/to/datasets /path/to/bench --num-samples 50
+"""
+import argparse
+import base64
+import glob
+import io
+import json
+import os
+import time
+
+import torch
+from datasets import load_dataset
+from flashmap import FlashMapDraftModel
+from PIL import Image
+from transformers import AutoProcessor, DynamicCache, LlavaNextForConditionalGeneration
+
+from data import MODEL
+from model import Drafter
+
+# --- Shared with dream/evaluation/eval_metrics.py; keep in sync. -------------
+
+SCIENCEQA_TEST = (
+    "hf://datasets/derek-thomas/ScienceQA/data/"
+    "test-00000-of-00001-f0e719df791966ff.parquet"
+)
+BENCHMARK_FILES = {
+    "scienceqa": ["ScienceQA/data/test-*.parquet", "ScienceQA/**/test*.parquet"],
+    "chartqa": ["ChartQA/data/test-*.parquet", "ChartQA/**/test*.parquet"],
+    "mathvista": ["MathVista/data/test-00001-of-00002*.parquet", "MathVista/**/test-*.parquet"],
+    "ocrbench": ["OCRBench-v2/data/test-00000-of-00011*.parquet", "OCRBench*/**/test-*.parquet"],
+    "mmt": ["processed_data/test.jsonl", "**/processed_data/*test*.jsonl", "mmt.parquet"],
+    "seed": ["processed_seed_data/test.jsonl", "processed_seed_data/seed_test.jsonl",
+             "**/processed_seed_data/*test*.jsonl", "seed.parquet"],
+}
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp")
+
+
+def find_benchmarks(roots, names):
+    found = {}
+    for name in names:
+        for root, pattern in ((r, p) for r in roots for p in BENCHMARK_FILES[name]):
+            files = sorted(glob.glob(os.path.join(root, pattern), recursive=True))
+            if files:
+                found[name] = (files, os.path.dirname(os.path.dirname(files[0])))
+                break
+        print(f"{name:<10} " + (", ".join(found[name][0]) if name in found else "NOT FOUND"), flush=True)
+    return found
+
+
+def to_image(value):
+    if isinstance(value, dict):
+        value = value["bytes"]
+    if isinstance(value, bytes):
+        value = Image.open(io.BytesIO(value))
+    elif isinstance(value, str):
+        value = Image.open(io.BytesIO(base64.b64decode(value.replace("\n", "") + "===")))
+    return value.convert("RGB")
+
+
+def load_samples(files, count):
+    kind = "parquet" if files[0].endswith(".parquet") else "json"
+    ds = load_dataset(kind, data_files=files, split="train")
+    ds = ds.filter(lambda image: image is not None, input_columns="image")
+    ds = ds.shuffle(seed=42)
+    return ds.select(range(min(count, len(ds))))
+
+
+def row_image(row, folder):
+    value = row.get("decoded_image") or row["image"]
+    if isinstance(value, str) and value.lower().endswith(IMAGE_EXTS):
+        value = Image.open(os.path.join(folder, value))
+    return to_image(value)
+
+
+def to_messages(row):
+    if "conversation" in row:
+        return [row["conversation"][0]]
+    question = row["question"] if row.get("question") is not None else row["query"]
+    content = [{"type": "image"}, {"type": "text", "text": question}]
+    if row.get("text_first"):
+        content.reverse()
+    return [{"role": "user", "content": content}]
+
+
+def summarize(records, labels):
+    def total(get, key):
+        return sum(get(r)[key] for r in records)
+
+    def rate(get, tokens, seconds):
+        return total(get, tokens) / total(get, seconds) if total(get, seconds) else 0.0
+
+    ar = lambda r: r["ar"]
+    ar_rate, ar_dec = rate(ar, "count", "time"), rate(ar, "decode_tokens", "decode_time")
+    summary = {"samples": len(records), "ar_tokens_per_sec": ar_rate, "sd": {}}
+    for label in labels:
+        sd = lambda r: r["sd"][label]
+        sd_rate, sd_dec = rate(sd, "count", "time"), rate(sd, "decode_tokens", "decode_time")
+        summary["sd"][label] = {
+            "sd_tokens_per_sec": sd_rate,
+            "speedup_end_to_end": sd_rate / ar_rate,
+            "speedup_decode_only": sd_dec / ar_dec if ar_dec else None,
+            "tokens_per_step": total(sd, "raw_count") / total(sd, "steps"),
+            "exact_match_rate": sum(sd(r)["match"] for r in records) / len(records),
+            "draft_prompt_fraction": total(sd, "draft_prompt_len") / total(sd, "prompt_len"),
+        }
+    return summary
+
+
+def overview(results, average, labels):
+    names = list(results)
+    head = f"{'setting':<34}" + "".join(f"{n[:11]:>14}" for n in names) + f"{'average':>14}"
+    rows = ["Speedup / tau", head]
+    for label in labels:
+        cells = [results[n]["sd"][label] for n in names] + [average[label]]
+        rows.append(f"{label:<34}" + "".join(
+            f"{c['speedup_end_to_end']:>8.2f}x{c['tokens_per_step']:>5.2f}" for c in cells))
+    return "\n".join(rows)
+
+
+def table(summary):
+    rows = [f"AR: {summary['ar_tokens_per_sec']:.1f} tokens/s over {summary['samples']} samples",
+            f"{'setting':<34}{'speedup':>9}{'tau':>7}{'tok/s':>8}{'match':>7}{'draft prompt':>14}"]
+    for label, m in summary["sd"].items():
+        rows.append(f"{label:<34}{m['speedup_end_to_end']:>8.2f}x{m['tokens_per_step']:>7.2f}"
+                    f"{m['sd_tokens_per_sec']:>8.1f}{m['exact_match_rate']:>7.0%}"
+                    f"{m['draft_prompt_fraction']:>14.0%}")
+    return "\n".join(rows)
+
+# --- vidflash ------------------------------------------------------------------
+
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--base-model-path", default=MODEL, help="LLaVA-1.6 folder or Hugging Face ID")
+    p.add_argument("--ckpt", nargs="+", required=True, help="vidflash drafter folders or Hugging Face IDs")
+    p.add_argument("--steps", type=int, nargs="+", default=[1], help="Flow-map steps per draft")
+    p.add_argument("--image-positions", nargs="+", default=["trained"], choices=["trained", "visible", "hidden"],
+                   help="Which prompt positions the drafter reads (see module docstring)")
+    p.add_argument("--data-file", nargs="+", default=[SCIENCEQA_TEST])
+    p.add_argument("--datasets-dir", nargs="+",
+                   help="Folders with the benchmarks, searched in order; overrides --data-file")
+    p.add_argument("--benchmarks", nargs="+", default=list(BENCHMARK_FILES), choices=list(BENCHMARK_FILES))
+    p.add_argument("--num-samples", type=int, default=100, help="Per data file")
+    p.add_argument("--warmup", type=int, default=3,
+                   help="Extra samples from the first data file, run first and not counted")
+    p.add_argument("--max-new-tokens", type=int, default=256)
+    p.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"],
+                   help="Target and drafter dtype (DREAM's script uses float16)")
+    p.add_argument("--device", default="cuda:0")
+    p.add_argument("--out-dir", default="results/vidflash_eval")
+    return p.parse_args()
+
+
+def sync(device):
+    if device.startswith("cuda"):
+        torch.cuda.synchronize()
+
+
+@torch.no_grad()
+def ar_generate(target, inputs, max_new, eos):
+    """Greedy decoding with one target forward per token, like DREAM's naive_generate
+    (which also stops once it has more than max_new tokens). Yields after each token."""
+    cache = DynamicCache()
+    out = target(**inputs, past_key_values=cache, use_cache=True, logits_to_keep=1)
+    tokens = []
+    while True:
+        token = out.logits[:, -1:].argmax(-1)
+        out = target(input_ids=token, past_key_values=cache, use_cache=True)
+        tokens.append(token.item())
+        yield tokens
+        if tokens[-1] == eos or len(tokens) > max_new:
+            return
+
+
+@torch.no_grad()
+def sd_generate(d, target, inputs, max_new, eos, visible, accepted):
+    """Greedy speculative decoding with drafter d. Yields after each verification
+    round, like DREAM's ea_generate, the raw tokens so far: they may run past EOS
+    or max_new, and run() trims them. Appends each round's accepted count to
+    `accepted`."""
+    K, P = d.K, inputs["input_ids"].shape[1]
+    with d.m.target_features(target) as feats:
+        cache = DynamicCache()
+        out = target(**inputs, past_key_values=cache, use_cache=True, logits_to_keep=1)
+        tokens = [out.logits[0, -1].argmax().item()]
+        d.write(feats(), visible)
+        if tokens[-1] == eos:  # nothing to draft; count the prefill as the one step
+            yield tokens
+            return
+        while True:
+            draft = d.draft(P + len(tokens) - 1, tokens[-1])
+            out = target(input_ids=torch.cat([draft.new_tensor([[tokens[-1]]]), draft], 1),
+                         past_key_values=cache, use_cache=True)
+            d.commit(feats())
+            x = torch.cat([draft[0], out.logits[0].argmax(-1)]).tolist()
+            n = next((i for i in range(K) if x[i] != x[K + i]), K)
+            new = x[:n] + [x[K + n]]
+            tokens += new
+            accepted.append(n)
+            if n < K:  # transformers 4.x reads crop(0) as "keep 0 tokens"
+                cache.crop(-(K - n))
+            # The cache holds every token but the newest, which is the next anchor.
+            assert cache.get_seq_length() == P + len(tokens) - 1, "target cache out of step"
+            yield tokens
+            if eos in new or len(tokens) >= max_new:
+                return
+
+
+def run(generate, args, eos_id):
+    """Time one generation, as DREAM's run(): the first yield marks the end of the
+    first step, whose tokens and time the decode-only rate leaves out."""
+    steps, first_time, first_len = 0, 0.0, 0
+    sync(args.device)
+    start = time.perf_counter()
+    for tokens in generate:
+        steps += 1
+        if steps == 1:
+            sync(args.device)
+            first_time = time.perf_counter() - start
+            first_len = len(tokens)
+    sync(args.device)
+    total_time = time.perf_counter() - start
+
+    raw = list(tokens)
+    tokens = raw[:args.max_new_tokens]
+    if eos_id in tokens:
+        tokens = tokens[:tokens.index(eos_id) + 1]
+    return {
+        "tokens": tokens,
+        "raw_count": len(raw),
+        "steps": steps,
+        "time": total_time,
+        "decode_tokens": max(len(tokens) - first_len, 0),
+        "decode_time": total_time - first_time,
+    }
+
+
+def visibility(mode, variant, input_ids, image_id):
+    if mode == "trained":
+        mode = "hidden" if variant == "text" else "visible"
+    if mode == "hidden":
+        return input_ids[0] != image_id
+    return torch.ones_like(input_ids[0], dtype=torch.bool)
+
+
+def main():
+    args = parse_args()
+    os.makedirs(args.out_dir, exist_ok=True)
+    if args.datasets_dir:
+        benchmarks = find_benchmarks(args.datasets_dir, args.benchmarks)
+        if not benchmarks:
+            raise SystemExit(f"No benchmark files found under {args.datasets_dir}")
+    else:
+        benchmarks = {os.path.splitext(os.path.basename(f))[0]: ([f], os.path.dirname(f))
+                      for f in args.data_file}
+
+    torch.manual_seed(0)
+    dtype = getattr(torch, args.dtype)
+    processor = AutoProcessor.from_pretrained(args.base_model_path)
+    target = LlavaNextForConditionalGeneration.from_pretrained(
+        args.base_model_path, dtype=dtype, device_map=args.device).eval()
+    drafters = {}
+    for ckpt in args.ckpt:
+        m = FlashMapDraftModel.from_pretrained(ckpt, dtype=dtype).to(args.device).eval()
+        m.check_target(target)
+        drafters[os.path.basename(ckpt.rstrip("/"))] = m
+    # (label, drafter name, steps, image positions); a mode that equals the
+    # checkpoint's trained one (vision drafter + visible) is run once, as trained.
+    settings = []
+    for name, m in drafters.items():
+        trained = "hidden" if m.config.variant == "text" else "visible"
+        modes = dict.fromkeys("trained" if mode == trained else mode for mode in args.image_positions)
+        settings += [(f"{name}/s{steps}" + ("" if mode == "trained" else f"/{mode}"), name, steps, mode)
+                     for steps in args.steps for mode in modes]
+
+    results = {}
+    for n, (name, (files, folder)) in enumerate(benchmarks.items()):
+        print(f"=== {name}", flush=True)
+        results[name] = evaluate(target, processor, drafters, files, folder, settings, args,
+                                 args.warmup if n == 0 else 0, os.path.join(args.out_dir, name))
+        print(table(results[name]), flush=True)
+
+    labels = [s[0] for s in settings]
+    average = {label: {key: sum(r["sd"][label][key] for r in results.values()) / len(results)
+                       for key in ("speedup_end_to_end", "tokens_per_step")}
+               for label in labels}
+    with open(os.path.join(args.out_dir, "summary.json"), "w") as f:
+        json.dump({"benchmarks": results, "average": average, "config": vars(args)}, f, indent=2)
+    print(overview(results, average, labels))
+
+
+def evaluate(target, processor, drafters, files, folder, settings, args, warmup, out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    eos_id, image_id = processor.tokenizer.eos_token_id, target.config.image_token_id
+    E, W = target.get_input_embeddings().weight, target.get_output_embeddings().weight
+    samples = load_samples(files, args.num_samples + warmup)
+    if len(samples) <= warmup:
+        raise SystemExit(f"Only {len(samples)} usable samples in {files}")
+
+    # Build the prompts first: the drafters' buffers are sized for the longest one.
+    prompts = []
+    for row in samples:
+        text = processor.apply_chat_template(to_messages(row), add_generation_prompt=True)
+        prompts.append(processor(images=row_image(row, folder), text=text, return_tensors="pt"))
+    K = max(m.config.block_size for m in drafters.values())
+    length = max(p["input_ids"].shape[1] for p in prompts) + args.max_new_tokens + 2 * K + 2
+    built = {}
+    for label, name, steps, _ in settings:
+        m = drafters[name]
+        if (name, steps) not in built:
+            built[name, steps] = Drafter(m, E, W, m.config.block_size, steps, length)
+
+    records = []
+    with open(os.path.join(out_dir, "samples.jsonl"), "w") as f:
+        for i, inputs in enumerate(prompts):
+            inputs = inputs.to(args.device, target.dtype)
+            prompt_len = inputs["input_ids"].shape[1]
+            ar = run(ar_generate(target, inputs, args.max_new_tokens, eos_id), args, eos_id)
+            sds = {}
+            for label, name, steps, mode in settings:
+                d, accepted = built[name, steps], []
+                visible = visibility(mode, d.m.config.variant, inputs["input_ids"], image_id)
+                sds[label] = run(sd_generate(d, target, inputs, args.max_new_tokens, eos_id, visible, accepted),
+                                 args, eos_id)
+                sds[label].update(draft_prompt_len=int(visible.sum()), prompt_len=prompt_len, accepted=accepted)
+            if i < warmup:
+                continue
+
+            def describe(result):
+                tokens = result.pop("tokens")
+                return {**result, "count": len(tokens),
+                        "text": processor.tokenizer.decode(tokens, skip_special_tokens=True)}, tokens
+
+            record = {"id": i - warmup, "sd": {}}
+            ar_desc, ar_tokens = describe(ar)
+            for key, sd in sds.items():
+                desc, tokens = describe(sd)
+                diff = next((j for j, (a, b) in enumerate(zip(ar_tokens, tokens)) if a != b), None)
+                if diff is None and len(ar_tokens) != len(tokens):
+                    diff = min(len(ar_tokens), len(tokens))
+                record["sd"][key] = {**desc, "match": diff is None, "first_diff": diff}
+            record["ar"] = ar_desc
+            records.append(record)
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.flush()
+            line = "  ".join(f"{k}: {v['time']:.2f}s tau {v['raw_count'] / v['steps']:.2f}"
+                             for k, v in record["sd"].items())
+            print(f"[{len(records)}/{len(prompts) - warmup}] AR {ar_desc['time']:.2f}s  {line}", flush=True)
+
+    labels = [s[0] for s in settings]
+    summary = summarize(records, labels)
+    for label in labels:
+        # Of the rounds that reached draft slot k, the share that accepted it.
+        acc = torch.tensor([n for r in records for n in r["sd"][label]["accepted"]], dtype=torch.long)
+        K = built[next((s[1], s[2]) for s in settings if s[0] == label)].K
+        summary["sd"][label]["slot_accept"] = [
+            ((acc > k).sum() / (acc >= k).sum().clamp_min(1)).item() for k in range(K)]
+    with open(os.path.join(out_dir, "summary.json"), "w") as f:
+        json.dump({**summary, "data_files": files}, f, indent=2)
+    return summary
+
+
+if __name__ == "__main__":
+    main()

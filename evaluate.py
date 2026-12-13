@@ -44,7 +44,10 @@ def spec_generate(d, target, inputs, max_new, eos, image_id):
             new = x[:n] + [x[K + n]]
             tokens += new[: new.index(eos) + 1] if eos in new else new
             accepted.append(n)
-            cache.crop(-(K - n))
+            # With every draft accepted there is nothing to remove; transformers 4.x read
+            # crop(0) as "keep 0 tokens" (5.x treats it as a no-op).
+            if n < K:
+                cache.crop(-(K - n))
     return tokens[:max_new], accepted
 
 

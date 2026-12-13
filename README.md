@@ -31,3 +31,13 @@ python evaluate.py --ckpt checkpoints/vision-K8 --steps 1 16 --n 50
 
 python evaluate.py --ckpt checkpoints/vision-K8 --bench val --n 50 --steps 1
 ```
+
+## Evaluate on the DREAM benchmarks
+
+`eval_metrics.py` runs the drafters on the same prompts as DREAM's `dream/evaluation/eval_metrics.py` (same benchmarks, sampling, prompts and AR baseline) and reports the same metrics in the same `summary.json` format. On the cluster, from the repo root:
+
+```
+sbatch --account=<account> setup_env.sbatch   # once: vidflash.ext3 overlay + both drafters
+sbatch --account=<account> smoke_test.sbatch  # 2 samples per benchmark
+sbatch --account=<account> run_all.sbatch     # 50 samples per benchmark
+```
