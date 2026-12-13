@@ -12,7 +12,8 @@
 # DREAM's code supports. Also downloads both drafters into $WORK/hf_cache so GPU
 # jobs can run offline. CPU only, needs internet. Run once from the repo root:
 #   sbatch --account=<account> setup_env.sbatch
-# Rerunning reuses the overlay and only reinstalls packages. If your singularity
+# Rerunning reuses the overlay and Miniforge and only reinstalls packages, into a
+# Python 3.12 conda env "vidflash" that /ext3/env.sh activates. If your singularity
 # has no "overlay create", start from an empty-overlay template instead:
 #   TEMPLATE=/path/to/overlay-25GB-500K.ext3.gz sbatch --account=<account> setup_env.sbatch
 set -euo pipefail
@@ -36,15 +37,17 @@ fi
   https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh
 
 singularity exec --overlay "$OVERLAY:rw" "$SIF" /bin/bash -c '
-set -euo pipefail
-if [ ! -d /ext3/miniforge3 ]; then
-  bash "$1/miniforge.sh" -b -p /ext3/miniforge3
-  printf "%s\n" "#!/bin/bash" "source /ext3/miniforge3/etc/profile.d/conda.sh" \
-    "export PATH=/ext3/miniforge3/bin:\$PATH" > /ext3/env.sh
-fi
+set -eo pipefail
+[ -d /ext3/miniforge3 ] || bash "$1/miniforge.sh" -b -p /ext3/miniforge3
+# Miniforge ships the newest Python; torch wheels for CUDA 12.6 need an older one.
+source /ext3/miniforge3/etc/profile.d/conda.sh
+[ -d /ext3/miniforge3/envs/vidflash ] || conda create -y -q -n vidflash python=3.12
+printf "%s\n" "#!/bin/bash" "source /ext3/miniforge3/etc/profile.d/conda.sh" \
+  "conda activate vidflash" > /ext3/env.sh
 source /ext3/env.sh
-pip install -q torch --index-url https://download.pytorch.org/whl/cu126
-pip install -q -r requirements.txt "transformers==5.27.0" pandas pyarrow
+python --version
+pip install --progress-bar off torch --index-url https://download.pytorch.org/whl/cu126
+pip install --progress-bar off -r requirements.txt "transformers==5.27.0" pandas pyarrow
 python -c "import torch, transformers, flashmap; print(\"torch\", torch.__version__, \"transformers\", transformers.__version__)"
 python -c "
 from huggingface_hub import snapshot_download
