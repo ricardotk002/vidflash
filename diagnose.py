@@ -274,6 +274,7 @@ def arms_for(variant, maps, betas):
     return out
 
 
+@torch.no_grad()
 def main():
     args = parse_args()
     if args.datasets_dir:
