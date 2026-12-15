@@ -199,6 +199,14 @@ def bridge_inproc():
     sd = list(em.sd_generate(d, target, inputs, 32, eos, visible, [], bridge))[-1]
     trim = lambda t: t[: t.index(eos) + 1] if eos in t else t[:32]
     check(trim(sd)[: len(ar)] == ar[: len(trim(sd))], "bridge: SD with image entries differs from AR")
+    i = len(ar) // 2
+    other = (ar[i] + 1) % W.shape[0]
+    same = em.tie_gap(target, inputs, ar, ar, i)
+    worse = em.tie_gap(target, inputs, ar, ar[:i] + [other], i)
+    check(same == 0.0, f"tie_gap with equal tokens {same} != 0")
+    check(worse is not None and worse > 0, f"tie_gap vs a non-argmax token {worse} not > 0 (AR is greedy)")
+    check(em.tie_gap(target, inputs, ar, ar[:i], i) is None, "tie_gap past the shorter sequence is not None")
+    print(f"  tie_gap: equal 0, vs non-argmax token {worse:.3g}")
     print(f"  bridge in process: {n_img} image entries, max logit change "
           f"{(with_img - base).abs().max():.3g}, -inf bias diff {(killed - base).abs().max():.1e}")
 

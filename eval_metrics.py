@@ -262,6 +262,19 @@ def sd_generate(d, target, inputs, max_new, eos, visible, accepted, bridge=None)
                 return
 
 
+@torch.no_grad()
+def tie_gap(target, inputs, ar_tokens, sd_tokens, i):
+    """Where SD first differs from AR (position i): the target's logit for AR's token
+    minus its logit for SD's, from one plain forward over the prompt and AR's first i
+    tokens. A gap near 0 is a near-tie that rounding can flip (bf16 batched verify vs
+    one-token AR); a large gap would point to a bug. None if SD stopped early."""
+    if i >= len(ar_tokens) or i >= len(sd_tokens):
+        return None
+    ids = torch.cat([inputs["input_ids"], inputs["input_ids"].new_tensor([ar_tokens[:i]])], 1)
+    logits = target(**dict(inputs, input_ids=ids, attention_mask=torch.ones_like(ids)), logits_to_keep=1).logits[0, -1]
+    return (logits[ar_tokens[i]] - logits[sd_tokens[i]]).float().item()
+
+
 def run(generate, args, eos_id):
     """Time one generation, as DREAM's run(): the first yield marks the end of the
     first step, whose tokens and time the decode-only rate leaves out."""
@@ -450,7 +463,8 @@ def evaluate(target, processor, drafters, bridges, files, folder, settings, args
                 diff = next((j for j, (a, b) in enumerate(zip(ar_tokens, tokens)) if a != b), None)
                 if diff is None and len(ar_tokens) != len(tokens):
                     diff = min(len(ar_tokens), len(tokens))
-                record["sd"][key] = {**desc, "match": diff is None, "first_diff": diff}
+                record["sd"][key] = {**desc, "match": diff is None, "first_diff": diff,
+                                     "diff_gap": None if diff is None else tie_gap(target, inputs, ar_tokens, tokens, diff)}
             record["ar"] = ar_desc
             records.append(record)
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -472,9 +486,12 @@ def evaluate(target, processor, drafters, bridges, files, folder, settings, args
         idx = torch.randint(len(sd), (1000, len(sd)), generator=torch.Generator().manual_seed(0))
         taus = raw[idx].sum(1) / n_steps[idx].sum(1)
         m["tau_ci95"] = torch.quantile(taus, torch.tensor([0.025, 0.975], dtype=torch.float64)).tolist()
+        gaps = [abs(r["diff_gap"]) for r in sd if r.get("diff_gap") is not None]
+        m["mismatch_max_gap"] = max(gaps) if gaps else None  # near 0: rounding ties, not a bug
         if m["exact_match_rate"] < 1:
             ids = [r["id"] for r in records if not r["sd"][label]["match"]]
-            print(f"WARNING: {label} differs from AR on samples {ids} (greedy SD must match AR)", flush=True)
+            print(f"WARNING: {label} differs from AR on samples {ids} (greedy SD must match AR); "
+                  f"largest logit gap at the first difference {m['mismatch_max_gap']}", flush=True)
     with open(os.path.join(out_dir, "summary.json"), "w") as f:
         json.dump({**summary, "data_files": args.split if split else files}, f, indent=2)
     return summary
