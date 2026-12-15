@@ -1,15 +1,23 @@
 import argparse
 import math
 import os
+import types
 from functools import partial
 
 import torch
 import torch.nn.functional as F
-import wandb
+from flashmap import FlashMapDraftModel
 from tqdm import tqdm
 from torch.utils.data import DataLoader
 from transformers import AutoProcessor, LlavaNextForConditionalGeneration
 
+NO_WANDB = types.SimpleNamespace(init=lambda **k: None, log=lambda *a, **k: None, finish=lambda: None, run=types.SimpleNamespace(id=None))
+try:
+    import wandb
+except ImportError:  # CPU tests; with wandb installed, WANDB_MODE=disabled turns logging off
+    wandb = NO_WANDB
+
+import shared_splits
 from data import MODEL, LlavaJsonl, collate
 from model import anchor_kv, cat_kv, context_kv, make_config, new_drafter, run, state_inputs
 from schedule import tau_inv
@@ -69,6 +77,8 @@ def main():
     p.add_argument("--lr", type=float, default=6e-4)
     p.add_argument("--kappa", type=float, default=7.0)
     p.add_argument("--n_val", type=int, default=64)
+    p.add_argument("--manifest", default=None,
+                   help="Shared-splits manifest the --data answers were made from (e.g. splits/v1/train_ablation.jsonl): its sha256 is checked and logged")
     p.add_argument("--eval_every", type=int, default=500)
     p.add_argument("--save_every", type=int, default=5000)
     p.add_argument("--out", default="checkpoints")
@@ -76,22 +86,35 @@ def main():
     p.add_argument("--group", default="block-sweep")
     p.add_argument("--run_name", default=None)
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--init_ckpt", default=None, help="Start from this drafter (its block size and variant win)")
+    p.add_argument("--model", "--base-model-path", dest="model", default=MODEL)
+    p.add_argument("--device", default="cuda")
+    p.add_argument("--workers", type=int, default=4)
     args = p.parse_args()
+    if args.init_ckpt:
+        init = FlashMapDraftModel.from_pretrained(args.init_ckpt, dtype=torch.float32)
+        args.block_size, args.variant = init.config.block_size, init.config.variant
+    dev = torch.device(args.device)
+    cuda = dev.type == "cuda"
     name = args.run_name or f"{args.variant}-K{args.block_size}"
     out = os.path.join(args.out, name)
     torch.manual_seed(0)
 
-    processor = AutoProcessor.from_pretrained(MODEL)
-    target = LlavaNextForConditionalGeneration.from_pretrained(MODEL, dtype=torch.bfloat16, device_map="cuda")
+    processor = AutoProcessor.from_pretrained(args.model)
+    target = LlavaNextForConditionalGeneration.from_pretrained(args.model, dtype=torch.bfloat16 if cuda else torch.float32, device_map=args.device)
     target.eval().requires_grad_(False)
     E, W = target.get_input_embeddings().weight, target.get_output_embeddings().weight
     image_id, pad_id = target.config.image_token_id, processor.tokenizer.pad_token_id
-    m = new_drafter(make_config(target, args.block_size, args.hidden_size, args.layers, args.heads, variant=args.variant)).cuda()
+    if args.init_ckpt:
+        m = init.to(dev)
+        m.check_target(target)
+    else:
+        m = new_drafter(make_config(target, args.block_size, args.hidden_size, args.layers, args.heads, variant=args.variant)).to(dev)
 
     full = LlavaJsonl(args.data, processor)
     train_ds, val_ds = LlavaJsonl(None, processor, full.rows[args.n_val :]), LlavaJsonl(None, processor, full.rows[: args.n_val])
     assert len(train_ds) >= args.bs, f"{len(full)} rows, {args.n_val} held out for validation: lower --n_val"
-    loader = partial(DataLoader, batch_size=args.bs, collate_fn=partial(collate, pad_id=pad_id), num_workers=4)
+    loader = partial(DataLoader, batch_size=args.bs, collate_fn=partial(collate, pad_id=pad_id), num_workers=args.workers)
     train_dl, val_dl = loader(train_ds, shuffle=True, drop_last=True), loader(val_ds)
 
     opt = torch.optim.AdamW(m.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.1)
@@ -101,12 +124,13 @@ def main():
     )
     state_path, start, run_id = os.path.join(out, "state.pt"), 0, None
     if args.resume and os.path.exists(state_path):
-        state = torch.load(state_path, map_location="cuda")
+        state = torch.load(state_path, map_location=dev)
         m.load_state_dict(state["model"]), opt.load_state_dict(state["opt"]), sched.load_state_dict(state["sched"])
         start, run_id = state["step"], state["wandb_id"]
     wandb.init(
         project=args.project, group=args.group, name=name, id=run_id, resume="allow" if run_id else None,
-        config=vars(args) | {"params": sum(x.numel() for x in m.parameters())},
+        config=vars(args) | {"params": sum(x.numel() for x in m.parameters())} | {"data_sha256": shared_splits.sha256(args.data),
+                             "manifest_sha256": shared_splits.verify(args.manifest) if args.manifest else None},
     )
     loss_args = dict(E=E, W=W, K=args.block_size, N=args.anchors, kappa=args.kappa, text_only=args.variant == "text", image_id=image_id)
 
@@ -118,17 +142,19 @@ def main():
     def evaluate():
         m.eval()
         losses, matches, valids = [], [], []
-        g = torch.random.get_rng_state(), torch.cuda.get_rng_state()
+        g = torch.random.get_rng_state(), torch.cuda.get_rng_state() if cuda else None
         torch.manual_seed(1)
         for batch in val_dl:
-            batch = {k: v.cuda() for k, v in batch.items()}
+            batch = {k: v.to(dev) for k, v in batch.items()}
             feats = target_features(m, target, batch)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=cuda):
                 losses.append(block_loss(m, batch, feats, **loss_args)[0])
-                zeros = torch.zeros(batch["input_ids"].shape[0], args.anchors, device="cuda")
+                zeros = torch.zeros(batch["input_ids"].shape[0], args.anchors, device=dev)
                 _, match, valid = block_loss(m, batch, feats, **loss_args, t=zeros)
             matches.append(match.flatten(0, 1)), valids.append(valid.flatten(0, 1))
-        torch.random.set_rng_state(g[0]), torch.cuda.set_rng_state(g[1])
+        torch.random.set_rng_state(g[0])
+        if cuda:
+            torch.cuda.set_rng_state(g[1])
         m.train()
         match, valid = torch.cat(matches), torch.cat(valids)
         slot_acc = (match & valid).sum(0) / valid.sum(0).clamp_min(1)
@@ -139,9 +165,9 @@ def main():
     m.train()
     bar = tqdm(range(start + 1, args.steps + 1), initial=start, total=args.steps)
     for step, batch in zip(bar, batches()):
-        batch = {k: v.cuda(non_blocking=True) for k, v in batch.items()}
+        batch = {k: v.to(dev, non_blocking=True) for k, v in batch.items()}
         feats = target_features(m, target, batch)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=cuda):
             loss, match, valid = block_loss(m, batch, feats, **loss_args)
         loss.backward()
         gnorm = torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)

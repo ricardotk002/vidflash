@@ -62,10 +62,12 @@ def state_inputs(m, x, t, E):
 
 
 def run(m, inputs, t, positions, kv, self_mask, cross_mask):
+    """cross_mask: one mask for every layer, or a list with one per layer."""
     cond = m.time_embed(t) + m.jump_embed(t)
     rope = rope_tables(positions, m.head_dim, m.config.rope_theta)
     h = m.x_embed(inputs)
-    for layer, ctx in zip(m.layers, kv):
+    masks = cross_mask if isinstance(cross_mask, (list, tuple)) else [cross_mask] * len(kv)
+    for layer, ctx, cross_mask in zip(m.layers, kv, masks):
         x, g = layer.self_attn_adaln(h, layer.self_attn_adaln.modulation(cond))
         h = h + g * attn(layer.self_attn, x, rope, layer.self_attn.project_kv(x, rope), self_mask)
         x, g = layer.cross_attn_adaln(h, layer.cross_attn_adaln.modulation(cond))
@@ -77,12 +79,25 @@ def run(m, inputs, t, positions, kv, self_mask, cross_mask):
 
 
 class Drafter:
+    """Drafts K slots per round; verify_k <= K of them go to the target (default K), so
+    each commit writes verify_k + 1 positions.
+
+    n_image > 0 adds a tail of n_image key/value slots after `length` for image entries
+    (vision_bridge.py): write_image fills it once per prompt, after write. Tail slots are
+    visible to every draft, with an additive per-layer attention bias; unused ones are
+    masked. With n_image = 0 drafting is unchanged."""
+
     @torch.no_grad()
-    def __init__(self, m, E, W, K, steps, length):
+    def __init__(self, m, E, W, K, steps, length, verify_k=None, n_image=0):
         c, dev = m.config, E.device
         self.m, self.E, self.W, self.K, self.grid = m, E, W, K, grid(steps, W.shape[0])
-        self.kv = torch.zeros(c.num_hidden_layers, 2, 1, c.num_attention_heads, length, m.head_dim, device=dev, dtype=m.dtype)
-        self.feats = torch.zeros(1, K + 1, c.target_hidden_size * len(c.target_layer_ids), device=dev, dtype=E.dtype)
+        self.verify_k = K if verify_k is None else verify_k
+        assert 1 <= self.verify_k <= K
+        self.length, self.n_image = length, n_image
+        self.kv = torch.zeros(c.num_hidden_layers, 2, 1, c.num_attention_heads, length + n_image, m.head_dim, device=dev, dtype=m.dtype)
+        # Additive attention bias of each tail slot, per layer; -inf = empty.
+        self.tail = torch.full((c.num_hidden_layers, n_image), float("-inf"), device=dev, dtype=m.dtype)
+        self.feats = torch.zeros(1, self.verify_k + 1, c.target_hidden_size * len(c.target_layer_ids), device=dev, dtype=E.dtype)
         self.visible, self.ar = torch.zeros(length, dtype=torch.bool, device=dev), torch.arange(length, device=dev)
         self.a, self.anchor = torch.zeros((), dtype=torch.long, device=dev), torch.zeros(1, dtype=torch.long, device=dev)
         self.blank = state_inputs(m, torch.zeros(1, K, W.shape[0], device=dev), torch.zeros(1, K, device=dev), E)
@@ -109,6 +124,9 @@ class Drafter:
         m, K, a = self.m, self.K, self.a
         self._put(a.view(1), anchor_kv(m, self.E.index_select(0, self.anchor)[None], a.view(1, 1)))
         mask = ((self.visible | (self.ar == a)) & (self.ar <= a)).view(1, 1, 1, -1)
+        if self.n_image:
+            base = torch.zeros(mask.shape, device=a.device, dtype=m.dtype).masked_fill(~mask, float("-inf"))
+            mask = [torch.cat([base, b.view(1, 1, 1, -1)], -1) for b in self.tail]
         kv, pos, x, inputs = [(t[0], t[1]) for t in self.kv], (a + 1 + self.ar[:K])[None], None, self.blank
         for s, nxt in zip(self.grid[:-1], self.grid[1:]):
             t = torch.full((1, K), s, device=a.device)
@@ -120,7 +138,7 @@ class Drafter:
         return logits.argmax(-1)
 
     def _commit(self):
-        idx = self.a + self.ar[: self.K + 1]
+        idx = self.a + self.ar[: self.verify_k + 1]
         self._put(idx, context_kv(self.m, self.feats, idx[None]))
         self.visible.index_fill_(0, idx, True)
 
@@ -129,6 +147,19 @@ class Drafter:
         n = feats.shape[1]
         self._put(self.ar[:n], context_kv(self.m, feats, self.ar[:n][None]))
         self.visible[:n] = visible
+        self.tail.fill_(float("-inf"))
+
+    @torch.no_grad()
+    def write_image(self, entries, positions, bias):
+        """Image entries (1, n, hidden), n <= n_image, already in the drafter's space, at
+        RoPE positions (n,); bias: a float, one per layer (layers,), or (layers, n)."""
+        n = entries.shape[1]
+        assert n <= self.n_image, f"{n} image entries, room for {self.n_image}"
+        idx = self.length + torch.arange(n, device=self.kv.device)
+        self._put(idx, project(self.m, entries.to(self.m.dtype), positions.view(1, -1).to(self.kv.device)))
+        b = torch.as_tensor(bias, device=self.kv.device, dtype=self.tail.dtype)
+        self.tail.fill_(float("-inf"))
+        self.tail[:, :n] = b.reshape(-1, 1).expand(len(self.tail), n) if b.dim() < 2 else b
 
     @torch.no_grad()
     def draft(self, a, anchor):
