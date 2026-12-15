@@ -277,7 +277,16 @@ trained on text features. E3 lets the drafter's layers adapt to the image entrie
   unfreezing the drafter adds. If E3 > E1b + C-data − B0, the two help each other.
 - **Block size:** E3 at K8; at K16 too if K16 won experiment 1.
 
-## Runs and budget (A100 hours; estimates until the timing run)
+## Runs and budget (A100 hours)
+
+**Measured (smoke_train job 78986, 2026-12-15, A100 40GB, batch 1, COCO rows):** median step
+0.26–0.33 s for every train_bridge arm (frozen 0.30, full 0.33, LoRA 0.32, alignment arms 0.26,
+E3 0.29), peak memory 17–18 GB. So E1/E3 at 2 epochs of `train_ablation` (about 30k steps) take
+about 2.5–3 h plus validation, and a 15k-step base drafter about 1–1.5 h. Benchmark rows with
+long answers will be somewhat slower. The training rows below are upper bounds; evaluation now
+dominates. 18 GB peak leaves room for batch 2 if wanted.
+
+Original estimates:
 
 | Step | Runs | Hours |
 |---|---|---|
